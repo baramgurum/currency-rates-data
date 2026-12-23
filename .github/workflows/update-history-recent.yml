@@ -1,0 +1,335 @@
+name: Update Recent History (daily, last ~13 months)
+
+on:
+  schedule:
+    # 30일·1년 차트용 일별 데이터. 하루 한 번이면 충분하다. 정시(0분)와 환율 갱신(3·13·23… 분)이 붐비는 시각은 피했다.
+    - cron: '27 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 환율 갱신(update-rates)·장기 데이터(update-history-long)와 순번 그룹을 따로 둔다 (같은 그룹이면 대기 중인 실행이 취소될 수 있다).
+# 푸시가 겹쳐도 아래 커밋 단계가 '최신 main 위에 다시 얹어서' 재시도하므로 충돌하지 않는다.
+concurrency:
+  group: update-history-recent
+  cancel-in-progress: false
+
+jobs:
+  build-history-recent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build history_recent.json (daily, Frankfurter v2)
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+
+          const DAYS_BACK = 400; // 오늘로부터 이만큼 전까지 (1년 + 여유 약 1개월)
+          const API = "https://api.frankfurter.dev";
+          // 차트에 쓸 통화·자산: 앱 선택창의 모든 법정통화(USD 는 기준이라 제외) + 금·은·비트코인·이더리움. (장기 파일과 같은 목록)
+          // 서버가 지원하지 않는 통화는 아래 '지원 확인' 단계에서 걸러져 로그에만 남는다.
+          const QUOTES = [
+            "AED","AFN","ALL","AMD","AOA","ARS","AUD","AWG","AZN","BAM","BBD","BDT","BHD","BIF",
+            "BND","BOB","BRL","BTN","BWP","BYN","BZD","CAD","CDF","CHF","CLP","CNY","COP","CRC",
+            "CVE","CZK","DJF","DKK","DOP","DZD","EGP","ERN","ETB","EUR","FJD","GBP","GEL","GHS",
+            "GMD","GNF","GTQ","GYD","HKD","HNL","HTG","HUF","IDR","ILS","INR","IQD","ISK","JMD",
+            "JOD","JPY","KES","KGS","KHR","KMF","KRW","KWD","KYD","KZT","LAK","LBP","LKR","LRD",
+            "LSL","LYD","MAD","MDL","MGA","MKD","MMK","MNT","MOP","MRU","MUR","MVR","MWK","MXN",
+            "MYR","MZN","NAD","NGN","NIO","NOK","NPR","NZD","OMR","PEN","PGK","PHP","PKR","PLN",
+            "PYG","QAR","RON","RSD","RUB","RWF","SAR","SBD","SCR","SDG","SEK","SGD","SLE","SOS",
+            "SRD","STN","SZL","THB","TJS","TMT","TND","TOP","TRY","TTD","TWD","TZS","UAH","UGX",
+            "UYU","UZS","VES","VND","VUV","WST","XAF","XCD","XCG","XOF","XPF","YER","ZAR","ZMW",
+            "ZWG",
+            "XAU","XAG","BTC","ETH"
+          ];
+          const BATCH_SIZE = 40; // 한 번에 요청하는 통화 수
+          const MUST_HAVE = ["KRW", "JPY", "EUR"];            // 이게 없으면 실패
+          const STALE_DAYS = 30;                               // 마지막 데이터가 이보다 오래된 통화는 뺀다 (발표가 끊긴 통화)
+          const MIN_ROWS = 300;                                // 400일 중 최소한 이만큼의 날짜가 있어야 한다
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          async function getJson(url, timeoutMs = 120000) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+              const res = await fetch(url, { signal: controller.signal, redirect: "follow", headers: { accept: "application/json" } });
+              if (!res.ok) {
+                const err = new Error("HTTP " + res.status);
+                err.status = res.status;
+                const ra = Number(res.headers && res.headers.get && res.headers.get("retry-after"));
+                err.retryAfterMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : 0;
+                throw err;
+              }
+              return await res.json();
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          // 429(요청이 너무 잦음)가 오면 서버가 알려 준 시간(없으면 15초부터 점점 길게)만큼 쉬었다가 다시 받는다. 최대 8번.
+          async function fetchRange(start, end, quotes) {
+            const url = `${API}/v2/rates?from=${start}&to=${end}&base=usd&quotes=${quotes.join(",").toLowerCase()}`;
+            let lastErr = null;
+            for (let attempt = 1; attempt <= 8; attempt++) {
+              try {
+                const data = await getJson(url);
+                if (!Array.isArray(data)) throw new Error("예상과 다른 응답 형식: " + JSON.stringify(data).slice(0, 200));
+                return data;
+              } catch (e) {
+                lastErr = e;
+                const wait = e.status === 429 ? Math.max(e.retryAfterMs || 0, Math.min(15000 * attempt, 90000)) : 3000 * attempt;
+                console.log(`  ${start} 시도 ${attempt} 실패(${e.message}), ${Math.round(wait / 1000)}초 뒤 다시`);
+                await sleep(wait);
+              }
+            }
+            throw new Error(`${start}..${end} 받기 실패: ${lastErr && lastErr.message}`);
+          }
+
+          // 서버가 그 통화를 지금도 주는지 확인한다 (최근 30일에 값이 하나라도 있어야 지원으로 본다).
+          // 지원하지 않는 코드를 묶음에 섞으면 요청 전체가 실패할 수 있어서 미리 걸러 낸다.
+          async function isSupported(cur, today) {
+            const from = new Date(Date.parse(today) - 30 * 86400000).toISOString().slice(0, 10);
+            const url = `${API}/v2/rates?from=${from}&to=${today}&base=usd&quotes=${cur.toLowerCase()}`;
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              try {
+                const d = await getJson(url, 30000);
+                return Array.isArray(d) && d.some((r) => Number(r.rate) > 0);
+              } catch (e) {
+                if (e.status === 429) {
+                  await sleep(Math.max(e.retryAfterMs || 0, Math.min(15000 * attempt, 90000)));
+                } else if (e.status >= 400 && e.status < 500) {
+                  return false;
+                } else {
+                  await sleep(3000 * attempt);
+                }
+              }
+            }
+            return null; // 확인하지 못함
+          }
+
+          async function run() {
+            const today = new Date().toISOString().slice(0, 10);
+            const start = new Date(Date.parse(today) - DAYS_BACK * 86400000).toISOString().slice(0, 10);
+
+            // 0) 서버가 지원하는 통화만 추린다
+            const supported = [];
+            const unsupported = [];
+            const unknown = [];
+            for (const cur of QUOTES) {
+              const ok = await isSupported(cur, today);
+              if (ok === true) supported.push(cur);
+              else if (ok === false) unsupported.push(cur);
+              else unknown.push(cur);
+              await sleep(1000);
+            }
+            console.log(`지원 확인: ${supported.length}개 지원, ${unsupported.length}개 미지원, ${unknown.length}개 확인 못함`);
+            if (unsupported.length) console.log("  미지원: " + unsupported.join(", "));
+            if (unknown.length) console.log("  확인 못함(제외): " + unknown.join(", "));
+            if (supported.length < 40) throw new Error(`지원 통화가 너무 적습니다(${supported.length}개)`);
+
+            // 1) 통화 묶음별로 400일치 일별 데이터를 받는다
+            const perCur = {}; // cur -> Map(date -> rate)
+            for (let i = 0; i < supported.length; i += BATCH_SIZE) {
+              const batch = supported.slice(i, i + BATCH_SIZE);
+              const part = await fetchRange(start, today, batch);
+              let used = 0;
+              for (const r of part) {
+                const cur = String(r.quote || "").toUpperCase();
+                const rate = Number(r.rate);
+                if (!r.date || !cur || !Number.isFinite(rate) || rate <= 0) continue;
+                if (String(r.base || "").toUpperCase() !== "USD") continue;
+                (perCur[cur] ||= new Map()).set(r.date, rate);
+                used++;
+              }
+              console.log(`묶음 ${Math.floor(i / BATCH_SIZE) + 1}: ${part.length}행 받음, ${used}행 사용`);
+              await sleep(3000);
+            }
+
+            // 2) 날짜 목록과 끝 날짜
+            const dateSet = new Set();
+            for (const m of Object.values(perCur)) for (const d of m.keys()) dateSet.add(d);
+            const dates = [...dateSet].sort();
+            const endDate = dates[dates.length - 1];
+            const startDate = dates[0];
+
+            // 3) 발표가 끊긴 통화(마지막 값이 30일 넘게 오래됨)는 뺀다
+            const dropped = [];
+            for (const [cur, m] of Object.entries(perCur)) {
+              const lastDate = [...m.keys()].sort().pop();
+              const ageDays = (Date.parse(endDate) - Date.parse(lastDate)) / 86400000;
+              if (ageDays > STALE_DAYS) {
+                dropped.push(`${cur}(마지막 ${lastDate})`);
+                delete perCur[cur];
+              }
+            }
+            if (dropped.length) console.log("발표가 끊겨 뺀 통화: " + dropped.join(", "));
+
+            // 4) 한 번에 4배 넘게 튀는 값을 처리한다 (코인 BTC·ETH 는 제외).
+            //  - 바로 다음 값이 원래 수준으로 돌아오면 '순간 오류'로 보고 그 한 점만 지운다.
+            //  - 돌아오지 않으면 통화 단위가 바뀐 것으로 보고 그 앞쪽 데이터를 버린다.
+            for (const [cur, m] of Object.entries(perCur)) {
+              if (cur === "BTC" || cur === "ETH") continue;
+              const keys = [...m.keys()].sort();
+              let prev = null;
+              let cutDate = null;
+              for (let i = 0; i < keys.length; i++) {
+                const v = m.get(keys[i]);
+                if (prev !== null && (v / prev > 4 || v / prev < 0.25)) {
+                  const next = i + 1 < keys.length ? m.get(keys[i + 1]) : null;
+                  if (next !== null && next / prev < 2 && next / prev > 0.5) {
+                    console.log(`경고: ${cur} ${keys[i]} 의 값이 한 번만 크게 튀어 그 점만 지웁니다`);
+                    m.delete(keys[i]);
+                    continue; // prev 는 그대로 둔다
+                  }
+                  cutDate = keys[i];
+                }
+                prev = v;
+              }
+              if (cutDate) {
+                console.log(`경고: ${cur} 은(는) ${cutDate} 부터 값 수준이 바뀌어, 그 이전 데이터를 버립니다`);
+                for (const d of keys) if (d < cutDate) m.delete(d);
+              }
+            }
+
+            // 5) 날짜별 행으로 합친다 (유효숫자 7자리로 파일 크기를 줄인다)
+            const rows = {};
+            for (const d of dates) rows[d] = {};
+            for (const [cur, m] of Object.entries(perCur)) {
+              for (const [d, v] of m) rows[d][cur] = Number(v.toPrecision(7));
+            }
+            const sorted = Object.keys(rows).filter((d) => Object.keys(rows[d]).length > 0).sort();
+            const lastRow = rows[sorted[sorted.length - 1]] || {};
+            const lastCount = Object.keys(lastRow).length;
+
+            // 6) 통화별 요약 (로그로 확인용)
+            const summary = Object.entries(perCur)
+              .map(([cur, m]) => ({ cur, first: [...m.keys()].sort()[0], count: m.size }))
+              .sort((a, b) => a.cur.localeCompare(b.cur));
+            console.log("통화별 시작·개수:");
+            for (const s of summary) console.log(`  ${s.cur}: ${s.first} 부터 ${s.count}일`);
+            const missing = QUOTES.filter((q) => !perCur[q]);
+            if (missing.length) console.log("받지 못했거나 뺀 통화: " + missing.join(", "));
+
+            // 7) 검증: 이상하면 기존 파일을 건드리지 않고 실패로 끝낸다
+            const problems = [];
+            if (sorted.length < MIN_ROWS) problems.push(`날짜 수가 너무 적음: ${sorted.length}`);
+            const lagDays = (Date.parse(today) - Date.parse(endDate)) / 86400000;
+            if (lagDays > 7) problems.push(`마지막 날짜가 너무 오래됨: ${endDate} (오늘 ${today})`);
+            if (lastCount < 28) problems.push(`마지막 날 통화 수가 적음: ${lastCount}`);
+            for (const must of MUST_HAVE) {
+              const s = summary.find((x) => x.cur === must);
+              if (!s || s.count < MIN_ROWS) problems.push(`${must} 데이터가 부족함`);
+            }
+            // 기존 ECB 값과 견주어 본다: 같은 날짜의 KRW·JPY·EUR 가 3% 넘게 다르면 실패 (최근 영업일 3일)
+            const sample = [];
+            for (const back of [20, 100, 250]) {
+              const d = new Date(Date.parse(endDate) - back * 86400000);
+              while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
+              sample.push(d.toISOString().slice(0, 10));
+            }
+            for (const d of sample) {
+              try {
+                const ecb = await getJson(`${API}/v1/${d}?base=USD&symbols=KRW,JPY,EUR`, 30000);
+                if (!ecb || ecb.date !== d) { console.log(`ECB 대조 ${d} 건너뜀 (ECB 는 ${ecb && ecb.date} 값을 줌)`); continue; }
+                for (const cur of MUST_HAVE) {
+                  const mine = perCur[cur] && perCur[cur].get(d);
+                  const ref = ecb.rates && ecb.rates[cur];
+                  if (!mine || !ref) continue;
+                  const diff = Math.abs(mine / ref - 1) * 100;
+                  console.log(`ECB 대조 ${d} ${cur}: 새 ${mine} / ECB ${ref} (차이 ${diff.toFixed(2)}%)`);
+                  if (diff > 3) problems.push(`${d} ${cur} 값이 ECB 와 ${diff.toFixed(1)}% 다름`);
+                }
+              } catch (e) {
+                console.log(`ECB 대조 ${d} 건너뜀: ${e.message}`);
+              }
+              await sleep(300);
+            }
+            if (fs.existsSync("history_recent.json")) {
+              try {
+                const old = JSON.parse(fs.readFileSync("history_recent.json", "utf8"));
+                const oldKeys = Object.keys(old.rates || {}).sort();
+                const oldLast = oldKeys.length ? Object.keys(old.rates[oldKeys[oldKeys.length - 1]]).length : 0;
+                if (oldLast > 0 && lastCount < oldLast * 0.8) {
+                  problems.push(`마지막 날 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
+                }
+              } catch (e) {}
+            }
+            if (problems.length > 0) {
+              console.error("검증 실패 - 기존 파일 보호:\n - " + problems.join("\n - "));
+              process.exit(1);
+            }
+
+            // 앱의 기존 차트 해석기가 그대로 읽을 수 있게 Frankfurter v1 과 같은 모양으로 쓴다
+            const ordered = {};
+            for (const d of sorted) ordered[d] = rows[d];
+            const payload = { amount: 1, base: "USD", start_date: sorted[0], end_date: sorted[sorted.length - 1], rates: ordered };
+            const text = JSON.stringify(payload);
+            if (text.length > 6 * 1024 * 1024) {
+              console.error(`파일이 너무 큽니다(${(text.length / 1048576).toFixed(1)}MB). 중단합니다.`);
+              process.exit(1);
+            }
+            fs.writeFileSync("history_recent.json", text);
+            console.log(`history_recent.json 저장: ${sorted.length}일, ${payload.start_date} ~ ${payload.end_date}, 마지막 날 ${lastCount}개 통화, ${(text.length / 1024).toFixed(0)}KB`);
+          }
+
+          run().catch((e) => {
+            console.error("실패:", e.message);
+            process.exit(1);
+          });
+          EOF
+
+      # 환율 갱신(update-rates)이 같은 시각에 푸시하며 main 을 바꿔 둘 수 있다.
+      # 그래서 매번 최신 main 으로 맞춘 뒤 파일만 다시 얹어 커밋하고, 밀리면 처음부터 다시 한다.
+      # 작성자를 github-actions[bot] 과 다르게 해야 update-rates 가 이 커밋을 자기 것으로 알고 덮어쓰지 않는다.
+      - name: Commit and push history_recent.json
+        id: commit
+        run: |
+          cp history_recent.json /tmp/history_recent.json
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/history_recent.json history_recent.json
+            git add history_recent.json
+            if git diff --cached --quiet; then
+              echo "변경 없음 - 커밋/푸시/캐시 비우기를 건너뜁니다."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git -c user.name="history-bot" -c user.email="history-bot@users.noreply.github.com" \
+              commit -m "chore: update recent history $(date -u +'%Y-%m-%d %H:%M UTC')"
+            if git push origin HEAD:main; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "푸시가 밀렸습니다(시도 $i). 15초 뒤 최신 main 위에서 다시 합니다."
+            sleep 15
+          done
+          echo "::error::5번 시도했지만 푸시하지 못했습니다."
+          exit 1
+
+      # jsDelivr 는 @main 주소를 오래 캐시한다. 비우고 실제로 새 파일이 나가는지 확인한다.
+      - name: Purge jsDelivr CDN cache and verify
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          EXPECT=$(node -p "JSON.parse(require('fs').readFileSync('history_recent.json','utf8')).end_date")
+          echo "새 파일의 end_date = $EXPECT"
+          for i in 1 2 3 4 5; do
+            echo "--- 캐시 비우기 시도 $i"
+            curl -sS --max-time 20 "https://purge.jsdelivr.net/gh/${REPO}@main/history_recent.json" || true
+            echo
+            sleep 20
+            GOT=$(curl -sS --max-time 60 "https://cdn.jsdelivr.net/gh/${REPO}@main/history_recent.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).end_date)}catch(e){console.log("parse-error")}})' || echo "fetch-error")
+            echo "CDN이 주는 값 = $GOT"
+            if [ "$GOT" = "$EXPECT" ]; then
+              echo "OK: CDN이 최신 값을 줍니다."
+              exit 0
+            fi
+          done
+          echo "::warning::jsDelivr 가 5번 비운 뒤에도 옛 파일을 줍니다 (기대 $EXPECT, 실제 $GOT). 데이터 파일 자체는 저장소에 올라갔습니다."
