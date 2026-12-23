@@ -221,8 +221,14 @@ jobs:
             const sorted = Object.keys(rows).sort();
             if (sorted.length < 1500) problems.push(`주 개수가 너무 적음: ${sorted.length}`);
             if (startDate > "1990-01-01") problems.push(`시작 날짜가 늦음: ${startDate}`);
-            const lastCount = Object.keys(rows[sorted[sorted.length - 1]]).length;
-            if (lastCount < 28) problems.push(`마지막 주 통화 수가 적음: ${lastCount}`);
+            // 월요일 새벽에는 이번 주 값이 일부 통화에만 있으므로, 마지막 한 줄이 아니라 '최근 14일 안에 값이 있는 통화 수'로 센다
+            const recentCount = (rs) => {
+              const ks = Object.keys(rs).sort();
+              const from = new Date(Date.parse(ks[ks.length - 1]) - 14 * 86400000).toISOString().slice(0, 10);
+              return new Set(ks.filter((d) => d >= from).flatMap((d) => Object.keys(rs[d]))).size;
+            };
+            const lastCount = recentCount(rows);
+            if (lastCount < 28) problems.push(`최근 14일 통화 수가 적음: ${lastCount}`);
             for (const must of MUST_HAVE) {
               const s = summary.find((x) => x.cur === must);
               if (!s || s.count < 1000) problems.push(`${must} 데이터가 부족함`);
@@ -260,6 +266,38 @@ jobs:
               }
             }
 
+            // 4배까지는 아니어도 1.5배 넘게 튀었다가 바로 제자리로 돌아오는 점(출처가 섞인 오류)을 처리한다 (코인 제외).
+            //  - 1~4번이면 그 점만 지운다 (예: JMD 2001-04-29).
+            //  - 5번 이상 되풀이되면 그 시기 전체를 믿을 수 없으므로, 마지막으로 크게 뛴 주부터만 남긴다 (예: LRD 2002~2004 의 27↔51).
+            for (const cur of Object.keys(weekly)) {
+              if (cur === "BTC" || cur === "ETH") continue;
+              const ds = sorted.filter((d) => rows[d][cur] !== undefined);
+              const big = (x) => x > 1.5 || x < 1 / 1.5;
+              const spikes = [];
+              let prev = null;
+              for (let i = 0; i < ds.length; i++) {
+                const v = rows[ds[i]][cur];
+                if (prev !== null && i + 1 < ds.length && big(v / prev)) {
+                  const back = rows[ds[i + 1]][cur] / prev;
+                  if (back > 0.87 && back < 1.15) { spikes.push(ds[i]); continue; }
+                }
+                prev = v;
+              }
+              if (spikes.length === 0) continue;
+              if (spikes.length < 5) {
+                console.log(`경고: ${cur} 의 순간 오류 ${spikes.length}점을 지웁니다: ${spikes.join(", ")}`);
+                for (const d of spikes) delete rows[d][cur];
+                continue;
+              }
+              const limit = new Date(Date.parse(spikes[spikes.length - 1]) + 365 * 86400000).toISOString().slice(0, 10);
+              let cut = spikes[spikes.length - 1];
+              for (let i = 1; i < ds.length && ds[i] <= limit; i++) {
+                if (big(rows[ds[i]][cur] / rows[ds[i - 1]][cur])) cut = ds[i];
+              }
+              console.log(`경고: ${cur} 은(는) 값이 ${spikes.length}번 오르내려, ${cut} 이전 데이터를 버립니다`);
+              for (const d of ds) if (d < cut) delete rows[d][cur];
+            }
+
             // 7) 기존 ECB 값과 견주어 본다: 같은 날짜의 KRW·JPY·EUR 가 3% 넘게 다르면 실패
             const sampleDates = ["2003-06-06", "2008-10-10", "2012-07-20", "2016-06-24", "2020-03-20", "2024-06-14"];
             for (const d of sampleDates) {
@@ -286,10 +324,9 @@ jobs:
                 if (oldWeeks > 0 && sorted.length < oldWeeks * 0.95) {
                   problems.push(`기존(${oldWeeks}주)보다 5% 넘게 줄었음: ${sorted.length}`);
                 }
-                const oldKeys = Object.keys(old.rates || {}).sort();
-                const oldLast = oldKeys.length ? Object.keys(old.rates[oldKeys[oldKeys.length - 1]]).length : 0;
+                const oldLast = oldWeeks > 0 ? recentCount(old.rates) : 0;
                 if (oldLast > 0 && lastCount < oldLast * 0.8) {
-                  problems.push(`마지막 주 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
+                  problems.push(`최근 14일 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
                 }
               } catch (e) {}
             }
