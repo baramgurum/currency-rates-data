@@ -18,7 +18,7 @@ concurrency:
 jobs:
   build-history-long:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,21 +31,30 @@ jobs:
           // 통화마다 데이터가 시작되는 해가 다르다(원·바트·위안 등 1981, 루피아·동 1984, 엔 1969 ...). 가장 많은 통화가 들어오는 1981 부터 받는다.
           const START_YEAR = 1981;
           const API = "https://api.frankfurter.dev";
-          // 차트에 쓸 통화·자산. 앱의 기존 차트 통화(ECB 29개) + ECB 에 없는 TWD·VND·AED + 금·은·비트코인·이더리움.
-          // (실제로 받아지는지는 아래 로그에서 확인한다. 없는 것은 조용히 빠지고 로그에만 남는다)
+          // 차트에 쓸 통화·자산: 앱 선택창의 모든 법정통화(USD 는 기준이라 제외) + 금·은·비트코인·이더리움.
+          // 서버가 지원하지 않는 통화는 아래 '지원 확인' 단계에서 걸러져 로그에만 남는다.
           const QUOTES = [
-            "AUD","BGN","BRL","CAD","CHF","CNY","CZK","DKK","EUR","GBP","HKD","HUF","IDR","ILS","INR","ISK",
-            "JPY","KRW","MXN","MYR","NOK","NZD","PHP","PLN","RON","SEK","SGD","THB","TRY","ZAR",
-            "TWD","VND","AED",
+            "AED","AFN","ALL","AMD","AOA","ARS","AUD","AWG","AZN","BAM","BBD","BDT","BHD","BIF",
+            "BND","BOB","BRL","BTN","BWP","BYN","BZD","CAD","CDF","CHF","CLP","CNY","COP","CRC",
+            "CVE","CZK","DJF","DKK","DOP","DZD","EGP","ERN","ETB","EUR","FJD","GBP","GEL","GHS",
+            "GMD","GNF","GTQ","GYD","HKD","HNL","HTG","HUF","IDR","ILS","INR","IQD","ISK","JMD",
+            "JOD","JPY","KES","KGS","KHR","KMF","KRW","KWD","KYD","KZT","LAK","LBP","LKR","LRD",
+            "LSL","LYD","MAD","MDL","MGA","MKD","MMK","MNT","MOP","MRU","MUR","MVR","MWK","MXN",
+            "MYR","MZN","NAD","NGN","NIO","NOK","NPR","NZD","OMR","PEN","PGK","PHP","PKR","PLN",
+            "PYG","QAR","RON","RSD","RUB","RWF","SAR","SBD","SCR","SDG","SEK","SGD","SLE","SOS",
+            "SRD","STN","SZL","THB","TJS","TMT","TND","TOP","TRY","TTD","TWD","TZS","UAH","UGX",
+            "UYU","UZS","VES","VND","VUV","WST","XAF","XCD","XCG","XOF","XPF","YER","ZAR","ZMW",
+            "ZWG",
             "XAU","XAG","BTC","ETH"
           ];
+          const BATCH_SIZE = 40; // 한 번에 요청하는 통화 수 (응답이 너무 커지지 않게 나눠 받는다)
           const MUST_HAVE = ["KRW", "JPY", "EUR"];            // 이게 없으면 실패
           const SHOULD_HAVE = ["TWD", "VND", "AED", "XAU"];   // 없으면 로그에 경고만
           const STALE_DAYS = 60;                               // 마지막 데이터가 이보다 오래된 통화는 뺀다 (발표가 끊긴 통화)
 
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-          async function getJson(url, timeoutMs = 60000) {
+          async function getJson(url, timeoutMs = 120000) {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
@@ -65,8 +74,8 @@ jobs:
 
           // 한 해 분량의 일별 데이터를 받는다.
           // 429(요청이 너무 잦음)가 오면 서버가 알려 준 시간(없으면 15초부터 점점 길게)만큼 쉬었다가 다시 받는다. 최대 8번.
-          async function fetchYear(start, end) {
-            const url = `${API}/v2/rates?from=${start}&to=${end}&base=usd&quotes=${QUOTES.join(",").toLowerCase()}`;
+          async function fetchYear(start, end, quotes) {
+            const url = `${API}/v2/rates?from=${start}&to=${end}&base=usd&quotes=${quotes.join(",").toLowerCase()}`;
             let lastErr = null;
             for (let attempt = 1; attempt <= 8; attempt++) {
               try {
@@ -83,6 +92,28 @@ jobs:
             throw new Error(`${start}..${end} 받기 실패: ${lastErr && lastErr.message}`);
           }
 
+          // 서버가 그 통화를 지금도 주는지 확인한다 (최근 30일에 값이 하나라도 있어야 지원으로 본다).
+          // 지원하지 않는 코드를 묶음에 섞으면 요청 전체가 실패할 수 있어서 미리 걸러 낸다.
+          async function isSupported(cur, today) {
+            const from = new Date(Date.parse(today) - 30 * 86400000).toISOString().slice(0, 10);
+            const url = `${API}/v2/rates?from=${from}&to=${today}&base=usd&quotes=${cur.toLowerCase()}`;
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              try {
+                const d = await getJson(url, 30000);
+                return Array.isArray(d) && d.some((r) => Number(r.rate) > 0);
+              } catch (e) {
+                if (e.status === 429) {
+                  await sleep(Math.max(e.retryAfterMs || 0, Math.min(15000 * attempt, 90000)));
+                } else if (e.status >= 400 && e.status < 500) {
+                  return false;
+                } else {
+                  await sleep(3000 * attempt);
+                }
+              }
+            }
+            return null; // 확인하지 못함
+          }
+
           // 월요일 날짜를 주(週)의 이름으로 쓴다
           function weekKey(dateStr) {
             const d = new Date(dateStr + "T00:00:00Z");
@@ -95,12 +126,35 @@ jobs:
             const today = new Date().toISOString().slice(0, 10);
             const thisYear = Number(today.slice(0, 4));
 
-            // 1) 해마다 일별 데이터를 받아 통화별로 모은다
+            // 0) 서버가 지원하는 통화만 추린다
+            const supported = [];
+            const unsupported = [];
+            const unknown = [];
+            for (const cur of QUOTES) {
+              const ok = await isSupported(cur, today);
+              if (ok === true) supported.push(cur);
+              else if (ok === false) unsupported.push(cur);
+              else unknown.push(cur);
+              await sleep(1000);
+            }
+            console.log(`지원 확인: ${supported.length}개 지원, ${unsupported.length}개 미지원, ${unknown.length}개 확인 못함`);
+            if (unsupported.length) console.log("  미지원: " + unsupported.join(", "));
+            if (unknown.length) console.log("  확인 못함(제외): " + unknown.join(", "));
+            if (supported.length < 40) throw new Error(`지원 통화가 너무 적습니다(${supported.length}개)`);
+            const batches = [];
+            for (let i = 0; i < supported.length; i += BATCH_SIZE) batches.push(supported.slice(i, i + BATCH_SIZE));
+
+            // 1) 해마다 일별 데이터를 받아 통화별로 모은다 (통화 묶음별로 따로 요청)
             const perCur = {}; // cur -> Map(date -> rate)
             for (let y = START_YEAR; y <= thisYear; y++) {
               const start = `${y}-01-01`;
               const end = y === thisYear ? today : `${y}-12-31`;
-              const rows = await fetchYear(start, end);
+              const rows = [];
+              for (const batch of batches) {
+                const part = await fetchYear(start, end, batch);
+                for (const r of part) rows.push(r);
+                await sleep(3000);
+              }
               let used = 0;
               for (const r of rows) {
                 const cur = String(r.quote || "").toUpperCase();
@@ -113,7 +167,6 @@ jobs:
               console.log(`${y}: ${rows.length}행 받음, ${used}행 사용`);
               // 1999 년 이후에는 해마다 충분한 행이 있어야 한다. 그 전에는 통화가 적고 성긴 해가 있어 검사하지 않는다.
               if (y >= 1999 && y < thisYear && used < 500) throw new Error(`${y}년 데이터가 너무 적습니다(${used}행)`);
-              await sleep(5000); // 서버가 요청이 잦다고 막지 않도록 천천히 (한 해에 5초)
             }
 
             // 2) 통화별로 '주 단위 마지막 값'을 뽑는다 (주말에도 값이 있는 코인 때문에 통화마다 따로 계산)
@@ -168,9 +221,8 @@ jobs:
             const sorted = Object.keys(rows).sort();
             if (sorted.length < 1500) problems.push(`주 개수가 너무 적음: ${sorted.length}`);
             if (startDate > "1990-01-01") problems.push(`시작 날짜가 늦음: ${startDate}`);
-            if (Object.keys(rows[sorted[sorted.length - 1]]).length < 28) {
-              problems.push(`마지막 주 통화 수가 적음: ${Object.keys(rows[sorted[sorted.length - 1]]).length}`);
-            }
+            const lastCount = Object.keys(rows[sorted[sorted.length - 1]]).length;
+            if (lastCount < 28) problems.push(`마지막 주 통화 수가 적음: ${lastCount}`);
             for (const must of MUST_HAVE) {
               const s = summary.find((x) => x.cur === must);
               if (!s || s.count < 1000) problems.push(`${must} 데이터가 부족함`);
@@ -234,6 +286,11 @@ jobs:
                 if (oldWeeks > 0 && sorted.length < oldWeeks * 0.95) {
                   problems.push(`기존(${oldWeeks}주)보다 5% 넘게 줄었음: ${sorted.length}`);
                 }
+                const oldKeys = Object.keys(old.rates || {}).sort();
+                const oldLast = oldKeys.length ? Object.keys(old.rates[oldKeys[oldKeys.length - 1]]).length : 0;
+                if (oldLast > 0 && lastCount < oldLast * 0.8) {
+                  problems.push(`마지막 주 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
+                }
               } catch (e) {}
             }
             if (problems.length > 0) {
@@ -246,6 +303,10 @@ jobs:
             for (const d of sorted) ordered[d] = rows[d];
             const payload = { amount: 1, base: "USD", start_date: startDate, end_date: endDate, rates: ordered };
             const text = JSON.stringify(payload);
+            if (text.length > 12 * 1024 * 1024) {
+              console.error(`파일이 너무 큽니다(${(text.length / 1048576).toFixed(1)}MB). 앱이 한 번에 받기엔 부담스러워 중단합니다.`);
+              process.exit(1);
+            }
             fs.writeFileSync("history_long.json", text);
             console.log(`history_long.json 저장: ${sorted.length}주, ${startDate} ~ ${endDate}, ${(text.length / 1024).toFixed(0)}KB`);
           }
