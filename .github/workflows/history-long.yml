@@ -18,28 +18,37 @@ concurrency:
 jobs:
   build-history-long:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build history_long.json (weekly, ECB via Frankfurter)
+      - name: Build history_long.json (weekly, Frankfurter v2)
         run: |
           node << 'EOF'
           const fs = require("fs");
 
           const START_YEAR = 1999;
-          const SOURCES = [
-            { base: "https://api.frankfurter.dev/v1", param: "base" },
-            { base: "https://api.frankfurter.app", param: "from" }
+          const API = "https://api.frankfurter.dev";
+          // 차트에 쓸 통화·자산. 앱의 기존 차트 통화(ECB 29개) + ECB 에 없는 TWD·VND·AED + 금·은·비트코인·이더리움.
+          // (실제로 받아지는지는 아래 로그에서 확인한다. 없는 것은 조용히 빠지고 로그에만 남는다)
+          const QUOTES = [
+            "AUD","BGN","BRL","CAD","CHF","CNY","CZK","DKK","EUR","GBP","HKD","HUF","IDR","ILS","INR","ISK",
+            "JPY","KRW","MXN","MYR","NOK","NZD","PHP","PLN","RON","SEK","SGD","THB","TRY","ZAR",
+            "TWD","VND","AED",
+            "XAU","XAG","BTC","ETH"
           ];
+          const MUST_HAVE = ["KRW", "JPY", "EUR"];            // 이게 없으면 실패
+          const SHOULD_HAVE = ["TWD", "VND", "AED", "XAU"];   // 없으면 로그에 경고만
+          const STALE_DAYS = 60;                               // 마지막 데이터가 이보다 오래된 통화는 뺀다 (발표가 끊긴 통화)
+
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-          async function getJson(url, timeoutMs = 30000) {
+          async function getJson(url, timeoutMs = 60000) {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
-              const res = await fetch(url, { signal: controller.signal, redirect: "follow" });
+              const res = await fetch(url, { signal: controller.signal, redirect: "follow", headers: { accept: "application/json" } });
               if (!res.ok) throw new Error("HTTP " + res.status);
               return await res.json();
             } finally {
@@ -47,20 +56,19 @@ jobs:
             }
           }
 
-          // 한 해(최대 366일) 분량을 받는다. 두 주소를 번갈아 최대 3바퀴 시도하고, 끝내 안 되면 실행을 실패시킨다.
+          // 한 해 분량의 일별 데이터를 받는다. 최대 4번 시도하고, 끝내 안 되면 실행을 실패시킨다.
           async function fetchYear(start, end) {
+            const url = `${API}/v2/rates?from=${start}&to=${end}&base=usd&quotes=${QUOTES.join(",").toLowerCase()}`;
             let lastErr = null;
-            for (let round = 0; round < 3; round++) {
-              for (const s of SOURCES) {
-                try {
-                  const data = await getJson(`${s.base}/${start}..${end}?${s.param}=USD`);
-                  if (data && data.rates && Object.keys(data.rates).length > 0) return data.rates;
-                  lastErr = new Error("빈 응답");
-                } catch (e) {
-                  lastErr = e;
-                }
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const data = await getJson(url);
+                if (!Array.isArray(data)) throw new Error("예상과 다른 응답 형식: " + JSON.stringify(data).slice(0, 200));
+                return data;
+              } catch (e) {
+                lastErr = e;
+                await sleep(3000 * attempt);
               }
-              await sleep(3000 * (round + 1));
             }
             throw new Error(`${start}..${end} 받기 실패: ${lastErr && lastErr.message}`);
           }
@@ -77,87 +85,132 @@ jobs:
             const today = new Date().toISOString().slice(0, 10);
             const thisYear = Number(today.slice(0, 4));
 
-            // 1) 해마다 일별 데이터를 받아 합친다
-            const daily = {};
+            // 1) 해마다 일별 데이터를 받아 통화별로 모은다
+            const perCur = {}; // cur -> Map(date -> rate)
             for (let y = START_YEAR; y <= thisYear; y++) {
               const start = `${y}-01-01`;
               const end = y === thisYear ? today : `${y}-12-31`;
-              const rates = await fetchYear(start, end);
-              const days = Object.keys(rates).length;
-              console.log(`${y}: ${days}개 날짜`);
-              if (y < thisYear && days < 40) {
-                throw new Error(`${y}년 데이터가 너무 적습니다(${days}개)`);
+              const rows = await fetchYear(start, end);
+              let used = 0;
+              for (const r of rows) {
+                const cur = String(r.quote || "").toUpperCase();
+                const rate = Number(r.rate);
+                if (!r.date || !cur || !Number.isFinite(rate) || rate <= 0) continue;
+                if (String(r.base || "").toUpperCase() !== "USD") continue;
+                (perCur[cur] ||= new Map()).set(r.date, rate);
+                used++;
               }
-              Object.assign(daily, rates);
-              await sleep(400);
+              console.log(`${y}: ${rows.length}행 받음, ${used}행 사용`);
+              if (y < thisYear && used < 500) throw new Error(`${y}년 데이터가 너무 적습니다(${used}행)`);
+              await sleep(500);
             }
 
-            // 2) 주간으로 줄인다: 한 주의 마지막 영업일 값을 그 주의 값으로 쓴다
-            const dates = Object.keys(daily).sort();
-            const byWeek = new Map();
-            for (const d of dates) byWeek.set(weekKey(d), d);
-            const weekDates = [...byWeek.values()].sort();
-            let rows = {};
-            for (const d of weekDates) {
-              const clean = {};
-              for (const [cur, val] of Object.entries(daily[d])) {
-                const num = Number(val);
-                if (Number.isFinite(num) && num > 0) clean[cur] = num;
+            // 2) 통화별로 '주 단위 마지막 값'을 뽑는다 (주말에도 값이 있는 코인 때문에 통화마다 따로 계산)
+            const weekly = {};     // cur -> Map(weekKey -> {date, rate})
+            const weekDate = new Map(); // weekKey -> 그 주에 데이터가 있는 가장 늦은 날짜
+            for (const [cur, m] of Object.entries(perCur)) {
+              const w = new Map();
+              for (const date of [...m.keys()].sort()) {
+                const wk = weekKey(date);
+                w.set(wk, { date, rate: m.get(date) });
+                if (!weekDate.has(wk) || weekDate.get(wk) < date) weekDate.set(wk, date);
               }
-              rows[d] = clean;
+              weekly[cur] = w;
+            }
+            const weekKeys = [...weekDate.keys()].sort();
+            const endDate = weekDate.get(weekKeys[weekKeys.length - 1]);
+            const startDate = weekDate.get(weekKeys[0]);
+
+            // 3) 발표가 끊긴 통화(마지막 값이 60일 넘게 오래됨)는 뺀다
+            const dropped = [];
+            for (const [cur, w] of Object.entries(weekly)) {
+              const lastDate = [...w.values()].reduce((a, v) => (v.date > a ? v.date : a), "");
+              const ageDays = (Date.parse(endDate) - Date.parse(lastDate)) / 86400000;
+              if (ageDays > STALE_DAYS) {
+                dropped.push(`${cur}(마지막 ${lastDate})`);
+                delete weekly[cur];
+              }
+            }
+            if (dropped.length) console.log("발표가 끊겨 뺀 통화: " + dropped.join(", "));
+
+            // 4) 주별 행으로 합친다
+            const rows = {};
+            for (const wk of weekKeys) rows[weekDate.get(wk)] = {};
+            for (const [cur, w] of Object.entries(weekly)) {
+              for (const [wk, v] of w) rows[weekDate.get(wk)][cur] = Number(v.rate.toPrecision(7)); // 파일 크기를 줄이려 유효숫자 7자리로
             }
 
-            // 3) 통화 단위를 바꾼 나라(디노미네이션)처럼 한 주 만에 4배 넘게 튀는 곳이 있으면, 그 앞쪽 데이터는 버린다
-            const allCurs = new Set();
-            for (const d of weekDates) for (const c of Object.keys(rows[d])) allCurs.add(c);
-            for (const cur of allCurs) {
-              let prev = null;
-              let cutIdx = -1;
-              weekDates.forEach((d, i) => {
-                const v = rows[d][cur];
-                if (v === undefined) return;
-                if (prev !== null && (v / prev > 4 || v / prev < 0.25)) cutIdx = i;
-                prev = v;
-              });
-              if (cutIdx > 0) {
-                console.log(`경고: ${cur} 은(는) ${weekDates[cutIdx]} 에 값이 크게 튀어, 그 이전 데이터를 버립니다`);
-                for (let i = 0; i < cutIdx; i++) delete rows[weekDates[i]][cur];
-              }
-            }
-
-            // 4) 통화별 시작 날짜·점 개수 요약 (로그로 확인용)
-            const summary = [];
-            for (const cur of [...allCurs].sort()) {
-              let first = null, count = 0;
-              for (const d of weekDates) {
-                if (rows[d][cur] !== undefined) {
-                  if (first === null) first = d;
-                  count++;
-                }
-              }
-              summary.push({ cur, first, count });
-            }
+            // 5) 통화별 시작·개수 요약 (로그로 확인용)
+            const summary = Object.entries(weekly)
+              .map(([cur, w]) => {
+                const dates = [...w.values()].map((v) => v.date).sort();
+                return { cur, first: dates[0], count: dates.length };
+              })
+              .sort((a, b) => a.cur.localeCompare(b.cur));
             console.log("통화별 시작·개수:");
             for (const s of summary) console.log(`  ${s.cur}: ${s.first} 부터 ${s.count}주`);
+            const missing = QUOTES.filter((q) => !weekly[q]);
+            if (missing.length) console.log("받지 못했거나 뺀 통화: " + missing.join(", "));
 
-            // 5) 검증: 이상하면 기존 파일을 건드리지 않고 실패로 끝낸다
-            const startDate = weekDates[0];
-            const endDate = weekDates[weekDates.length - 1];
-            const lastRow = rows[endDate];
+            // 6) 검증: 이상하면 기존 파일을 건드리지 않고 실패로 끝낸다
             const problems = [];
-            if (weekDates.length < 1200) problems.push(`주 개수가 너무 적음: ${weekDates.length}`);
+            const sorted = Object.keys(rows).sort();
+            if (sorted.length < 1200) problems.push(`주 개수가 너무 적음: ${sorted.length}`);
             if (startDate > "1999-02-01") problems.push(`시작 날짜가 늦음: ${startDate}`);
-            if (Object.keys(lastRow).length < 25) problems.push(`마지막 주 통화 수가 적음: ${Object.keys(lastRow).length}`);
-            for (const must of ["KRW", "JPY", "EUR"]) {
+            if (Object.keys(rows[sorted[sorted.length - 1]]).length < 28) {
+              problems.push(`마지막 주 통화 수가 적음: ${Object.keys(rows[sorted[sorted.length - 1]]).length}`);
+            }
+            for (const must of MUST_HAVE) {
               const s = summary.find((x) => x.cur === must);
               if (!s || s.count < 1000) problems.push(`${must} 데이터가 부족함`);
             }
+            for (const should of SHOULD_HAVE) {
+              const s = summary.find((x) => x.cur === should);
+              if (!s || s.count < 200) console.log(`경고: ${should} 데이터가 없거나 짧습니다 (${s ? s.count + "주" : "없음"})`);
+            }
+            // 값이 한 주 만에 4배 넘게 튀는 통화는 그 앞쪽을 버린다 (단위 변경 같은 경우). 코인(BTC·ETH)은 제외
+            for (const [cur, w] of Object.entries(weekly)) {
+              if (cur === "BTC" || cur === "ETH") continue;
+              let prev = null;
+              let cutWk = null;
+              for (const wk of [...w.keys()].sort()) {
+                const v = w.get(wk).rate;
+                if (prev !== null && (v / prev > 4 || v / prev < 0.25)) cutWk = wk;
+                prev = v;
+              }
+              if (cutWk) {
+                console.log(`경고: ${cur} 은(는) ${cutWk} 주에 값이 크게 튀어, 그 이전 데이터를 버립니다`);
+                for (const wk of w.keys()) {
+                  if (wk < cutWk) delete rows[weekDate.get(wk)][cur];
+                }
+              }
+            }
+
+            // 7) 기존 ECB 값과 견주어 본다: 같은 날짜의 KRW·JPY·EUR 가 3% 넘게 다르면 실패
+            const sampleDates = ["2003-06-06", "2008-10-10", "2012-07-20", "2016-06-24", "2020-03-20", "2024-06-14"];
+            for (const d of sampleDates) {
+              try {
+                const ecb = await getJson(`${API}/v1/${d}?base=USD&symbols=KRW,JPY,EUR`, 30000);
+                for (const cur of ["KRW", "JPY", "EUR"]) {
+                  const mine = perCur[cur] && perCur[cur].get(d);
+                  const ref = ecb && ecb.rates && ecb.rates[cur];
+                  if (!mine || !ref) continue;
+                  const diff = Math.abs(mine / ref - 1) * 100;
+                  console.log(`ECB 대조 ${d} ${cur}: 새 ${mine} / ECB ${ref} (차이 ${diff.toFixed(2)}%)`);
+                  if (diff > 3) problems.push(`${d} ${cur} 값이 ECB 와 ${diff.toFixed(1)}% 다름`);
+                }
+              } catch (e) {
+                console.log(`ECB 대조 ${d} 건너뜀: ${e.message}`);
+              }
+              await sleep(300);
+            }
+
             if (fs.existsSync("history_long.json")) {
               try {
                 const old = JSON.parse(fs.readFileSync("history_long.json", "utf8"));
                 const oldWeeks = Object.keys(old.rates || {}).length;
-                if (oldWeeks > 0 && weekDates.length < oldWeeks * 0.95) {
-                  problems.push(`기존(${oldWeeks}주)보다 5% 넘게 줄었음: ${weekDates.length}`);
+                if (oldWeeks > 0 && sorted.length < oldWeeks * 0.95) {
+                  problems.push(`기존(${oldWeeks}주)보다 5% 넘게 줄었음: ${sorted.length}`);
                 }
               } catch (e) {}
             }
@@ -166,11 +219,13 @@ jobs:
               process.exit(1);
             }
 
-            // 앱의 기존 차트 해석기가 그대로 읽을 수 있게 Frankfurter 와 같은 모양으로 쓴다
-            const payload = { amount: 1, base: "USD", start_date: startDate, end_date: endDate, rates: rows };
+            // 앱의 기존 차트 해석기가 그대로 읽을 수 있게 Frankfurter v1 과 같은 모양으로 쓴다
+            const ordered = {};
+            for (const d of sorted) ordered[d] = rows[d];
+            const payload = { amount: 1, base: "USD", start_date: startDate, end_date: endDate, rates: ordered };
             const text = JSON.stringify(payload);
             fs.writeFileSync("history_long.json", text);
-            console.log(`history_long.json 저장: ${weekDates.length}주, ${startDate} ~ ${endDate}, ${(text.length / 1024).toFixed(0)}KB`);
+            console.log(`history_long.json 저장: ${sorted.length}주, ${startDate} ~ ${endDate}, ${(text.length / 1024).toFixed(0)}KB`);
           }
 
           run().catch((e) => {
