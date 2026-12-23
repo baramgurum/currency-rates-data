@@ -5,6 +5,11 @@ on:
     # 30일·1년 차트용 일별 데이터. 하루 한 번이면 충분하다. 정시(0분)와 환율 갱신(3·13·23… 분)이 붐비는 시각은 피했다.
     - cron: '27 2 * * *'
   workflow_dispatch:
+    inputs:
+      full:
+        description: "전체 다시 받기 (통화를 추가했을 때만 체크)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,6 +29,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build history_recent.json (daily, Frankfurter v2)
+        env:
+          FULL: ${{ inputs.full }}
         run: |
           node << 'EOF'
           const fs = require("fs");
@@ -112,11 +119,22 @@ jobs:
             return null; // 확인하지 못함
           }
 
-          async function run() {
-            const today = new Date().toISOString().slice(0, 10);
-            const start = new Date(Date.parse(today) - DAYS_BACK * 86400000).toISOString().slice(0, 10);
+          // 저장해 둔 파일에 있는 통화 목록. 파일이 없거나 깨졌으면 null → 하나씩 다시 확인한다.
+          function savedCurrencies() {
+            try {
+              const old = JSON.parse(fs.readFileSync("history_recent.json", "utf8"));
+              const keys = Object.keys(old.rates || {}).sort();
+              const since = new Date(Date.parse(keys[keys.length - 1]) - STALE_DAYS * 86400000).toISOString().slice(0, 10);
+              const have = new Set(keys.filter((d) => d >= since).flatMap((d) => Object.keys(old.rates[d])));
+              const list = QUOTES.filter((q) => have.has(q));
+              return list.length >= 40 ? list : null;
+            } catch (e) {
+              return null;
+            }
+          }
 
-            // 0) 서버가 지원하는 통화만 추린다
+          // 서버에 하나씩 물어 지원 통화를 추린다
+          async function probe(today) {
             const supported = [];
             const unsupported = [];
             const unknown = [];
@@ -131,6 +149,17 @@ jobs:
             if (unsupported.length) console.log("  미지원: " + unsupported.join(", "));
             if (unknown.length) console.log("  확인 못함(제외): " + unknown.join(", "));
             if (supported.length < 40) throw new Error(`지원 통화가 너무 적습니다(${supported.length}개)`);
+            return supported;
+          }
+
+          async function run() {
+            const today = new Date().toISOString().slice(0, 10);
+            const start = new Date(Date.parse(today) - DAYS_BACK * 86400000).toISOString().slice(0, 10);
+
+            // 0) 평소에는 저장된 파일의 통화 목록을 그대로 쓴다. 'Run workflow' 에서 체크했거나 파일이 없으면 다시 확인한다.
+            let supported = process.env.FULL === "true" ? null : savedCurrencies();
+            if (supported) console.log(`저장된 통화 목록 사용: ${supported.length}개`);
+            else supported = await probe(today);
 
             // 1) 통화 묶음별로 400일치 일별 데이터를 받는다
             const perCur = {}; // cur -> Map(date -> rate)
