@@ -18,7 +18,7 @@ concurrency:
 jobs:
   build-history-long:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,25 +49,34 @@ jobs:
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
               const res = await fetch(url, { signal: controller.signal, redirect: "follow", headers: { accept: "application/json" } });
-              if (!res.ok) throw new Error("HTTP " + res.status);
+              if (!res.ok) {
+                const err = new Error("HTTP " + res.status);
+                err.status = res.status;
+                const ra = Number(res.headers && res.headers.get && res.headers.get("retry-after"));
+                err.retryAfterMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : 0;
+                throw err;
+              }
               return await res.json();
             } finally {
               clearTimeout(timer);
             }
           }
 
-          // 한 해 분량의 일별 데이터를 받는다. 최대 4번 시도하고, 끝내 안 되면 실행을 실패시킨다.
+          // 한 해 분량의 일별 데이터를 받는다.
+          // 429(요청이 너무 잦음)가 오면 서버가 알려 준 시간(없으면 15초부터 점점 길게)만큼 쉬었다가 다시 받는다. 최대 8번.
           async function fetchYear(start, end) {
             const url = `${API}/v2/rates?from=${start}&to=${end}&base=usd&quotes=${QUOTES.join(",").toLowerCase()}`;
             let lastErr = null;
-            for (let attempt = 1; attempt <= 4; attempt++) {
+            for (let attempt = 1; attempt <= 8; attempt++) {
               try {
                 const data = await getJson(url);
                 if (!Array.isArray(data)) throw new Error("예상과 다른 응답 형식: " + JSON.stringify(data).slice(0, 200));
                 return data;
               } catch (e) {
                 lastErr = e;
-                await sleep(3000 * attempt);
+                const wait = e.status === 429 ? Math.max(e.retryAfterMs || 0, Math.min(15000 * attempt, 90000)) : 3000 * attempt;
+                console.log(`  ${start} 시도 ${attempt} 실패(${e.message}), ${Math.round(wait / 1000)}초 뒤 다시`);
+                await sleep(wait);
               }
             }
             throw new Error(`${start}..${end} 받기 실패: ${lastErr && lastErr.message}`);
@@ -102,7 +111,7 @@ jobs:
               }
               console.log(`${y}: ${rows.length}행 받음, ${used}행 사용`);
               if (y < thisYear && used < 500) throw new Error(`${y}년 데이터가 너무 적습니다(${used}행)`);
-              await sleep(500);
+              await sleep(5000); // 서버가 요청이 잦다고 막지 않도록 천천히 (한 해에 5초)
             }
 
             // 2) 통화별로 '주 단위 마지막 값'을 뽑는다 (주말에도 값이 있는 코인 때문에 통화마다 따로 계산)
