@@ -203,8 +203,13 @@ jobs:
               for (const [d, v] of m) rows[d][cur] = Number(v.toPrecision(7));
             }
             const sorted = Object.keys(rows).filter((d) => Object.keys(rows[d]).length > 0).sort();
-            const lastRow = rows[sorted[sorted.length - 1]] || {};
-            const lastCount = Object.keys(lastRow).length;
+            // 당일 값은 하루 동안 조금씩 채워지므로(새벽엔 일부 통화만 있다) 마지막 하루가 아니라 '최근 7일 안에 값이 있는 통화 수'로 센다
+            const recentCount = (rs) => {
+              const ks = Object.keys(rs).sort();
+              const from = new Date(Date.parse(ks[ks.length - 1]) - 6 * 86400000).toISOString().slice(0, 10);
+              return new Set(ks.filter((d) => d >= from).flatMap((d) => Object.keys(rs[d]))).size;
+            };
+            const lastCount = recentCount(Object.fromEntries(sorted.map((d) => [d, rows[d]])));
 
             // 6) 통화별 요약 (로그로 확인용)
             const summary = Object.entries(perCur)
@@ -220,7 +225,7 @@ jobs:
             if (sorted.length < MIN_ROWS) problems.push(`날짜 수가 너무 적음: ${sorted.length}`);
             const lagDays = (Date.parse(today) - Date.parse(endDate)) / 86400000;
             if (lagDays > 7) problems.push(`마지막 날짜가 너무 오래됨: ${endDate} (오늘 ${today})`);
-            if (lastCount < 28) problems.push(`마지막 날 통화 수가 적음: ${lastCount}`);
+            if (lastCount < 28) problems.push(`최근 7일 통화 수가 적음: ${lastCount}`);
             for (const must of MUST_HAVE) {
               const s = summary.find((x) => x.cur === must);
               if (!s || s.count < MIN_ROWS) problems.push(`${must} 데이터가 부족함`);
@@ -252,10 +257,9 @@ jobs:
             if (fs.existsSync("history_recent.json")) {
               try {
                 const old = JSON.parse(fs.readFileSync("history_recent.json", "utf8"));
-                const oldKeys = Object.keys(old.rates || {}).sort();
-                const oldLast = oldKeys.length ? Object.keys(old.rates[oldKeys[oldKeys.length - 1]]).length : 0;
+                const oldLast = Object.keys(old.rates || {}).length ? recentCount(old.rates) : 0;
                 if (oldLast > 0 && lastCount < oldLast * 0.8) {
-                  problems.push(`마지막 날 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
+                  problems.push(`최근 7일 통화 수가 기존(${oldLast}개)보다 20% 넘게 줄었음: ${lastCount}`);
                 }
               } catch (e) {}
             }
@@ -274,7 +278,7 @@ jobs:
               process.exit(1);
             }
             fs.writeFileSync("history_recent.json", text);
-            console.log(`history_recent.json 저장: ${sorted.length}일, ${payload.start_date} ~ ${payload.end_date}, 마지막 날 ${lastCount}개 통화, ${(text.length / 1024).toFixed(0)}KB`);
+            console.log(`history_recent.json 저장: ${sorted.length}일, ${payload.start_date} ~ ${payload.end_date}, 최근 7일 ${lastCount}개 통화, ${(text.length / 1024).toFixed(0)}KB`);
           }
 
           run().catch((e) => {
