@@ -2,9 +2,10 @@ name: Update Exchange Rates & Core Assets (Official APIs Only)
 
 on:
   schedule:
-    # GitHub 예약 실행은 서버가 붐비면 늦어지거나 통째로 건너뛰어진다. 10분마다 깨워 두고, 실제 갱신 여부는 스크립트가 직접 판단한다
+    # GitHub 예약 실행은 서버가 붐비면 늦어지거나 통째로 건너뛰어진다. 10분 간격일 때 하루 1~6번만 도는 날이 이어져(5~8시간 공백),
+    # 호출이 너무 잦아 후순위로 밀린다는 가설을 시험하려고 30분마다로 줄였다. 실제 갱신 여부는 스크립트가 직접 판단한다
     # (OER 200통화·귀금속 + ETH 는 마지막 갱신 후 50분, TwelveData 16통화 실시간·등락률은 15분이 지났을 때만). 정시(0분)는 가장 붐비므로 피했다.
-    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '7,37 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,13 +19,15 @@ concurrency:
 jobs:
   fetch-rates:
     runs-on: ubuntu-latest
+    # 이 작업이 멈추면 같은 순번 그룹의 뒤 실행이 모두 줄을 서서 환율 갱신이 몇 시간씩 끊긴다. 평소 3분 안쪽이라 넉넉히 15분.
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
-      - name: Fetch FX, metals, core crypto & 3-year history
+      - name: Fetch FX, metals & core crypto
         env:
           OER_APP_ID: ${{ secrets.OER_APP_ID }}
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
@@ -151,29 +154,6 @@ jobs:
             return { rates, quotes };
           }
 
-          // [공식 ECB 데이터] 3년 치 과거 환율 수집
-          async function fetchHistory3Y() {
-            const end = new Date();
-            const start = new Date();
-            start.setFullYear(end.getFullYear() - 3);
-            const startStr = start.toISOString().slice(0, 10);
-            const endStr = end.toISOString().slice(0, 10);
-
-            const urls = [
-              `https://api.frankfurter.dev/v1/${startStr}..${endStr}?base=USD`,
-              `https://api.frankfurter.app/${startStr}..${endStr}?from=USD`
-            ];
-
-            for (const url of urls) {
-              const data = await fetchJsonWithTimeout(url, 15000);
-              if (data?.rates && Object.keys(data.rates).length > 100) {
-                fs.writeFileSync("history_3y.json", JSON.stringify(data));
-                return true;
-              }
-            }
-            return false;
-          }
-
           async function run() {
             const now = new Date();
             const nowMs = now.getTime();
@@ -258,14 +238,6 @@ jobs:
               }
             }
 
-            // 3년 치 과거 차트 데이터 (파일이 없거나, 수동 실행이거나, 매일 UTC 00시 03분대일 때)
-            const hasHistory = fs.existsSync("history_3y.json");
-            const isDailyHistorySlot = now.getUTCHours() === 0 && now.getUTCMinutes() < 20;
-            if (!hasHistory || isManual || isDailyHistorySlot) {
-              const historyOk = await fetchHistory3Y();
-              if (historyOk) didUpdate = true;
-            }
-
             if (!didUpdate && existing) {
               console.log("새로운 시세 갱신 대상 없음 - 기존 최신 파일을 그대로 유지합니다.");
               process.exit(0);
@@ -301,22 +273,39 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add latest.json
-          if [ -f "history_3y.json" ]; then git add history_3y.json; fi
-          if git diff --cached --quiet; then
-            echo "변경 없음 - 커밋/푸시/캐시 비우기를 건너뜁니다."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
+          # 다른 워크플로(장기·최근 차트 데이터)가 그 사이에 main 을 바꿔 두면 푸시가 거절된다.
+          # 그래서 이번에 만든 파일을 따로 두고, 밀리면 최신 main 으로 맞춘 뒤 다시 얹어서 재시도한다.
+          mkdir -p /tmp/out
+          cp latest.json /tmp/out/latest.json
+          for i in 1 2 3 4 5; do
+            if [ "$i" -gt 1 ]; then
+              git fetch origin main
+              git reset --hard origin/main
+              cp /tmp/out/latest.json latest.json
+            fi
+            git add latest.json
+            if git diff --cached --quiet; then
+              echo "변경 없음 - 커밋/푸시/캐시 비우기를 건너뜁니다."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             LAST_AUTHOR=$(git log -1 --pretty=%an)
             if [ "$LAST_AUTHOR" = "github-actions[bot]" ]; then
               git commit --amend -m "chore: update rates $(date -u +'%Y-%m-%d %H:%M UTC')"
-              git push --force-with-lease
+              PUSH="git push --force-with-lease"
             else
               git commit -m "chore: update rates $(date -u +'%Y-%m-%d %H:%M UTC')"
-              git push
+              PUSH="git push"
             fi
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
+            if $PUSH; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "푸시가 밀렸습니다(시도 $i). 10초 뒤 최신 main 위에서 다시 합니다."
+            sleep 10
+          done
+          echo "::error::5번 시도했지만 푸시하지 못했습니다."
+          exit 1
 
       # 푸시한 뒤 jsDelivr 캐시를 비우고, 정말 새 값이 나가는지 확인한다. 안 나가면 다시 비우고(최대 5회), 끝내 안 되면 빨간 실패로 표시한다.
       # (예전에는 결과를 버려서 비우기가 실패해도 아무도 몰랐고, 앱에는 며칠 전 환율이 그대로 보였다)
@@ -330,8 +319,6 @@ jobs:
           for i in 1 2 3 4 5; do
             echo "--- 캐시 비우기 시도 $i"
             curl -sS --max-time 20 "https://purge.jsdelivr.net/gh/${REPO}@main/latest.json" || true
-            echo
-            curl -sS --max-time 20 "https://purge.jsdelivr.net/gh/${REPO}@main/history_3y.json" || true
             echo
             sleep 20
             GOT=$(curl -sS --max-time 20 "https://cdn.jsdelivr.net/gh/${REPO}@main/latest.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).updated_at_iso)}catch(e){console.log("parse-error")}})' || echo "fetch-error")
